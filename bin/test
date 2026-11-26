@@ -1,0 +1,13 @@
+#!/usr/bin/env ruby
+# Run all tests:          bin/test
+# Run one file:           bin/test/snowflake_test.rb
+# Run tests by name:      bin/test -n /backwards/
+
+root = File.expand_path("..", __dir__)
+$LOAD_PATH.unshift File.join(root, "test") # so `require "test_helper"` works
+
+files, options = ARGV.partition { |arg| arg.end_with?(".rb") }
+ARGV.replace(options) # leave only options for Minitest
+
+files = Dir[File.join(root, "test", "*_test.rb")].sort if files.empty?
+files.each { |file| require File.expand_path(file) }

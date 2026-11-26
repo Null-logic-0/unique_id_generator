@@ -1,0 +1,16 @@
+# Editors
+.idea/
+.vscode/
+*.swp
+
+# macOS
+.DS_Store
+
+# Bundler
+.bundle/
+vendor/bundle/
+
+# Ruby
+*.gem
+coverage/
+tmp/

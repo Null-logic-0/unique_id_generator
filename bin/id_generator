@@ -1,0 +1,138 @@
+#!/usr/bin/env ruby
+# bin/id_generator
+require_relative '../lib/id_generator/multi_master'
+require_relative '../lib/id_generator/uuid'
+require_relative '../lib/id_generator/ticket_server'
+require_relative '../lib/id_generator/snowflake'
+
+def take(generator, count = 4)
+  # make count IDs and collect them
+  Array.new(count) { generator.next_id }
+end
+
+# Start `clients` threads that all ask the same server for IDs at once.
+def ask_concurrently(server, clients:, per_client:)
+  threads = Array.new(clients) do
+    Thread.new { Array.new(per_client) { server.next_id } }
+  end
+  threads.map(&:value)
+end
+
+def describe_snowflake(id)
+  parts = IdGenerator::Snowflake.decode(id)
+  "#{id}  time=#{parts[:time].strftime('%H:%M:%S.%L')}  worker=#{parts[:worker_id]}  seq=#{parts[:sequence]}"
+end
+
+def multi_master_demo
+  puts "1) Plain auto-increment on two servers (both start at 1, step 1):"
+  a = IdGenerator::MultiMaster.new(offset: 1, increment: 1)
+  b = IdGenerator::MultiMaster.new(offset: 1, increment: 1)
+  puts "   A: #{take(a)}"
+  puts "   B: #{take(b)}   <- same IDs, collision!"
+
+  puts "2) Multi-master: step = number of servers (2), offset = server number:"
+  a = IdGenerator::MultiMaster.new(offset: 1, increment: 2)
+  b = IdGenerator::MultiMaster.new(offset: 2, increment: 2)
+  puts "   A: #{take(a)}"
+  puts "   B: #{take(b)}"
+
+  puts "3) Add server C (offset 3) but forget to change the step:"
+  c = IdGenerator::MultiMaster.new(offset: 3, increment: 2)
+  puts "   C: #{take(c)}   <- collides with A"
+end
+
+def uuid_demo
+  id = IdGenerator::Uuid.new.next_id
+
+  puts "1) One UUID and its parts:"
+  puts "   #{id}"
+  puts "   #{' ' * 14}^ version: #{id[14]} (4 = random)"
+  puts "   #{' ' * 19}^ variant: #{id[19]} (8, 9, a or b = standard UUID)"
+  puts "   The other 122 bits are random."
+
+  puts "2) Two machines, 100,000 IDs each, at the same time, no coordination:"
+  machines = Array.new(2) do
+    generator = IdGenerator::Uuid.new
+    Thread.new { Array.new(100_000) { generator.next_id } }
+  end
+  ids_a, ids_b = machines.map(&:value)
+  puts "   IDs both machines made: #{(ids_a & ids_b).size}"
+
+  puts "3) Size:"
+  puts "   UUID:           #{id.bytesize} bytes as text, 16 bytes as binary"
+  puts "   64-bit integer: 8 bytes"
+
+  puts "4) Are UUIDs in creation order?"
+  batch = take(IdGenerator::Uuid.new, 5)
+  batch.each { |u| puts "   #{u}" }
+  puts "   Sorted order == creation order? #{batch == batch.sort}"
+end
+
+def ticket_demo
+  puts "1) Three clients ask one ticket server at the same time:"
+  server = IdGenerator::TicketServer.new(work_time: 0.001)
+  results = ask_concurrently(server, clients: 3, per_client: 4)
+  results.each_with_index { |ids, i| puts "   client #{i + 1}: #{ids}" }
+  all = results.flatten
+  puts "   #{all.size} IDs, #{all.size - all.uniq.size} duplicates"
+
+  puts "2) Same test, but the server forgets to lock:"
+  server = IdGenerator::TicketServer.new(work_time: 0.001, lock: false)
+  all = ask_concurrently(server, clients: 3, per_client: 4).flatten
+  puts "   #{all.size} IDs, #{all.size - all.uniq.size} duplicates   <- race condition!"
+
+  puts "3) Bottleneck: each ID takes the server 1 ms. Add more clients:"
+  [1, 2, 4, 8].each do |clients|
+    server = IdGenerator::TicketServer.new(work_time: 0.001)
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    ask_concurrently(server, clients: clients, per_client: 200 / clients)
+    seconds = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+    puts format("   %d client(s): 200 IDs in %.2fs = %4d IDs/sec", clients, seconds, 200 / seconds)
+  end
+end
+
+def snowflake_demo
+  generator = IdGenerator::Snowflake.new(worker_id: 1)
+  id = generator.next_id
+  bits = id.to_s(2).rjust(64, "0")
+
+  puts "1) One Snowflake ID and its 64 bits:"
+  puts "   #{id}"
+  puts "   #{bits[0]} | #{bits[1, 41]} | #{bits[42, 10]} | #{bits[52, 12]}"
+  puts "   s | #{'timestamp: ms since epoch (41 bits)'.ljust(41)} | #{'worker'.ljust(10)} | sequence"
+  parts = IdGenerator::Snowflake.decode(id)
+  puts "   decoded: #{parts[:time].strftime('%Y-%m-%d %H:%M:%S.%L UTC')}, worker #{parts[:worker_id]}, sequence #{parts[:sequence]}"
+
+  puts "2) One machine, 5 IDs as fast as possible (same millisecond -> sequence grows):"
+  take(generator, 5).each { |i| puts "   #{describe_snowflake(i)}" }
+
+  puts "3) Two machines in the SAME millisecond (frozen clock):"
+  frozen = -> { IdGenerator::Snowflake::EPOCH + 1_000 }
+  a = IdGenerator::Snowflake.new(worker_id: 1, clock: frozen)
+  b = IdGenerator::Snowflake.new(worker_id: 2, clock: frozen)
+  take(a, 2).each { |i| puts "   A: #{describe_snowflake(i)}" }
+  take(b, 2).each { |i| puts "   B: #{describe_snowflake(i)}" }
+
+  puts "4) IDs sort by time:"
+  ids = take(generator, 10_000)
+  puts "   10,000 IDs, already sorted? #{ids == ids.sort}"
+
+  puts "5) The clock jumps back 5 ms:"
+  now = 2_000_000_000_000
+  clock = IdGenerator::Snowflake.new(worker_id: 1, clock: -> { now })
+  clock.next_id
+  now -= 5
+  begin
+    clock.next_id
+  rescue RuntimeError => e
+    puts "   Refused: #{e.message}"
+  end
+end
+
+case ARGV[0] # first word after the script name
+when "multi_master" then multi_master_demo
+when "uuid" then uuid_demo
+when "ticket_server" then ticket_demo
+when "snowflake" then snowflake_demo
+else puts "Usage: bin/id_generator multi_master"
+end
